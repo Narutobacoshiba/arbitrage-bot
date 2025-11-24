@@ -1,0 +1,45 @@
+{
+  "name": "universal-arbitrage-router",
+  "version": "1.0.0",
+  "description": "Universal Arbitrage Router for Uniswap V2, V3, and V4",
+  "main": "index.js",
+  "scripts": {
+    "compile": "hardhat compile",
+    "test": "hardhat test",
+    "deploy:router": "hardhat run scripts/deploy-router.ts",
+    "deploy:simulator": "hardhat run scripts/deploy-simulator.ts",
+    "deploy:all": "hardhat run scripts/deploy-all.ts",
+    "verify": "hardhat run scripts/verify-contracts.ts",
+    "clean": "hardhat clean",
+    "size": "hardhat size-contracts",
+    "typechain": "hardhat typechain"
+  },
+  "keywords": [
+    "uniswap",
+    "arbitrage",
+    "defi",
+    "solidity",
+    "ethereum",
+    "typescript"
+  ],
+  "author": "",
+  "license": "MIT",
+  "devDependencies": {
+    "@nomicfoundation/hardhat-toolbox": "^4.0.0",
+    "@nomicfoundation/hardhat-verify": "^2.0.0",
+    "@openzeppelin/hardhat-upgrades": "^3.0.0",
+    "@typechain/ethers-v6": "^0.5.0",
+    "@typechain/hardhat": "^9.0.0",
+    "@types/node": "^20.10.0",
+    "hardhat": "^2.19.0",
+    "hardhat-contract-sizer": "^2.10.0",
+    "hardhat-gas-reporter": "^1.0.9",
+    "ts-node": "^10.9.2",
+    "typechain": "^8.3.2",
+    "typescript": "^5.3.3"
+  },
+  "dependencies": {
+    "@openzeppelin/contracts": "^5.0.0",
+    "dotenv": "^16.3.1"
+  }
+}

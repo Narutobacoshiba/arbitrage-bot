@@ -119,6 +119,46 @@ contract UniversalArbitrageSimulator {
     }
 
     /**
+     * @notice Simulate a Uniswap V2 exact output swap
+     * @dev Uses inverse constant product formula (x * y = k) with 0.3% fee
+     * @param input Encoded input: (address pair, address tokenIn, address tokenOut)
+     * @param amountOut The desired output amount
+     * @return amountIn The calculated input amount required
+     */
+    function _simulateV2SwapExactOut(
+        bytes calldata input,
+        uint256 amountOut
+    ) internal view returns (uint256 amountIn) {
+        address pair;
+        address tokenIn;
+
+        assembly {
+            let inputPtr := input.offset
+            pair := shr(96, calldataload(inputPtr))
+            tokenIn := shr(96, calldataload(add(inputPtr, 20)))
+        }
+
+        // Get reserves
+        (uint112 reserve0, uint112 reserve1,) = IUniswapV2Pair(pair).getReserves();
+
+        address token0 = IUniswapV2Pair(pair).token0();
+        bool isToken0 = tokenIn == token0;
+
+        (uint112 reserveIn, uint112 reserveOut) = isToken0
+            ? (reserve0, reserve1)
+            : (reserve1, reserve0);
+
+        // Calculate input amount using V2 inverse formula
+        // amountIn = (reserveIn * amountOut * 1000) / ((reserveOut - amountOut) * 997) + 1
+        require(amountOut < reserveOut, "Insufficient liquidity");
+        uint256 numerator = uint256(reserveIn) * amountOut * 1000;
+        uint256 denominator = (uint256(reserveOut) - amountOut) * 997;
+        amountIn = (numerator / denominator) + 1;
+
+        return amountIn;
+    }
+
+    /**
      * @notice Simulate a Uniswap V3 exact input swap using QuoterV2
      * @dev Calls Uniswap V3 QuoterV2 contract to get accurate quote
      * @param input Encoded input: (address pool, address tokenIn, address tokenOut)
@@ -165,9 +205,61 @@ contract UniversalArbitrageSimulator {
             uint256
         ) {
             return _amountOut;
-        } catch (bytes memory reason) {
+        } catch {
             // QuoterV2 reverts with the quote data, we need to handle it
             // For simulation purposes, if it fails, we revert
+            revert SimulationFailed();
+        }
+    }
+
+    /**
+     * @notice Simulate a Uniswap V3 exact output swap using QuoterV2
+     * @dev Calls Uniswap V3 QuoterV2 contract to get accurate quote
+     * @param input Encoded input: (address pool, address tokenIn, address tokenOut)
+     * @param amountOut The desired output amount
+     * @return amountIn The estimated input amount required from QuoterV2
+     */
+    function _simulateV3SwapExactOut(
+        bytes calldata input,
+        uint256 amountOut
+    ) internal returns (uint256 amountIn) {
+        if (quoterV3 == address(0)) {
+            revert QuoterNotConfigured();
+        }
+
+        address pool;
+        address tokenIn;
+        address tokenOut;
+
+        assembly {
+            let inputPtr := input.offset
+            pool := shr(96, calldataload(inputPtr))
+            tokenIn := shr(96, calldataload(add(inputPtr, 20)))
+            tokenOut := shr(96, calldataload(add(inputPtr, 40)))
+        }
+
+        // Get pool fee
+        uint24 fee = IUniswapV3Pool(pool).fee();
+
+        // Prepare QuoterV2 params for exact output
+        IQuoterV2.QuoteExactOutputSingleParams memory params = IQuoterV2
+            .QuoteExactOutputSingleParams({
+            tokenIn: tokenIn,
+            tokenOut: tokenOut,
+            amount: amountOut,
+            fee: fee,
+            sqrtPriceLimitX96: 0 // No price limit
+        });
+
+        // Call QuoterV2 to get quote
+        try IQuoterV2(quoterV3).quoteExactOutputSingle(params) returns (
+            uint256 _amountIn,
+            uint160,
+            uint32,
+            uint256
+        ) {
+            return _amountIn;
+        } catch {
             revert SimulationFailed();
         }
     }
@@ -216,6 +308,91 @@ contract UniversalArbitrageSimulator {
         } catch {
             revert SimulationFailed();
         }
+    }
+
+    /**
+     * @notice Simulate a Uniswap V4 exact output swap using V4 Quoter
+     * @dev Calls Uniswap V4 Quoter contract to get accurate quote
+     * @param input Encoded input: (address poolManager, PoolKey, bool zeroForOne, bytes hookData)
+     * @param amountOut The desired output amount
+     * @return amountIn The estimated input amount required from V4 Quoter
+     */
+    function _simulateV4SwapExactOut(
+        bytes calldata input,
+        uint256 amountOut
+    ) internal returns (uint256 amountIn) {
+        if (quoterV4 == address(0)) {
+            revert QuoterNotConfigured();
+        }
+
+        // Decode V4 input
+        (
+            ,
+            IUniswapV4PoolManager.PoolKey memory poolKey,
+            bool zeroForOne,
+            bytes memory hookData
+        ) = abi.decode(input, (address, IUniswapV4PoolManager.PoolKey, bool, bytes));
+
+        // Prepare V4 Quoter params for exact output
+        IQuoterV4.QuoteExactSingleParams memory params = IQuoterV4
+            .QuoteExactSingleParams({
+            poolKey: poolKey,
+            zeroForOne: zeroForOne,
+            exactAmount: uint128(amountOut),
+            sqrtPriceLimitX96: zeroForOne
+                ? 4295128739  // MIN_SQRT_RATIO + 1
+                : 1461446703485210103287273052203988822378723970342, // MAX_SQRT_RATIO - 1
+            hookData: hookData
+        });
+
+        // Call V4 Quoter to get quote
+        try IQuoterV4(quoterV4).quoteExactOutputSingle(params) returns (
+            uint256 _amountIn,
+            uint256
+        ) {
+            return _amountIn;
+        } catch {
+            revert SimulationFailed();
+        }
+    }
+
+    /**
+     * @notice Simulate exact output execution to estimate required input amount
+     * @dev Works with V2, V3, and V4 swaps using appropriate quoter contracts
+     *      Commands are processed in REVERSE order for exact output calculation
+     *      NOTE: This function is not view because quoters use state-changing calls
+     *      that revert. Use with eth_call (staticcall) off-chain for zero gas cost.
+     * @param commands The commands to simulate (must be exact out commands)
+     * @param inputs The encoded inputs for each command
+     * @param amountOut The desired final output amount
+     * @return estimatedAmountIn The estimated required input amount
+     */
+    function simulateExactOut(
+        bytes calldata commands,
+        bytes[] calldata inputs,
+        uint256 amountOut
+    ) external returns (uint256 estimatedAmountIn) {
+        require(commands.length == inputs.length, "Length mismatch");
+        require(commands.length > 0, "Empty commands");
+
+        uint256 currentAmount = amountOut;
+
+        // Process commands in REVERSE order for exact output
+        for (uint256 i = commands.length; i > 0; i--) {
+            uint256 commandType = uint8(commands[i - 1]);
+
+            if (commandType == Commands.V2_SWAP_EXACT_OUT) {
+                currentAmount = _simulateV2SwapExactOut(inputs[i - 1], currentAmount);
+            } else if (commandType == Commands.V3_SWAP_EXACT_OUT) {
+                currentAmount = _simulateV3SwapExactOut(inputs[i - 1], currentAmount);
+            } else if (commandType == Commands.V4_SWAP_EXACT_OUT) {
+                currentAmount = _simulateV4SwapExactOut(inputs[i - 1], currentAmount);
+            } else {
+                revert InvalidCommand();
+            }
+        }
+
+        return currentAmount;
     }
 
     /**

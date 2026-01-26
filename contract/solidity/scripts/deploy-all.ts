@@ -51,12 +51,16 @@ async function main(): Promise<{ routerAddress: string; simulatorAddress: string
   console.log("=".repeat(60));
   console.log();
 
+  const quoters = QUOTER_ADDRESSES[network] || QUOTER_ADDRESSES.mainnet;
+  const quoterV3 = process.env[`${network.toUpperCase()}_QUOTER_V3`] || quoters.v3;
+  const quoterV4 = process.env[`${network.toUpperCase()}_QUOTER_V4`] || quoters.v4;
+
   // ============================
   // Deploy UniversalArbitrageRouter
   // ============================
   console.log("📝 [1/2] Deploying UniversalArbitrageRouter...");
   const UniversalArbitrageRouter = await ethers.getContractFactory("UniversalArbitrageRouter");
-  const router = await UniversalArbitrageRouter.deploy();
+  const router = await UniversalArbitrageRouter.deploy(quoterV3, quoterV4);
   await router.waitForDeployment();
   const routerAddress = await router.getAddress();
   console.log("✅ UniversalArbitrageRouter deployed to:", routerAddress);
@@ -65,9 +69,6 @@ async function main(): Promise<{ routerAddress: string; simulatorAddress: string
   // ============================
   // Deploy UniversalArbitrageSimulator
   // ============================
-  const quoters = QUOTER_ADDRESSES[network] || QUOTER_ADDRESSES.mainnet;
-  const quoterV3 = process.env[`${network.toUpperCase()}_QUOTER_V3`] || quoters.v3;
-  const quoterV4 = process.env[`${network.toUpperCase()}_QUOTER_V4`] || quoters.v4;
 
   console.log("📝 [2/2] Deploying UniversalArbitrageSimulator...");
   console.log("  V3 Quoter:", quoterV3);

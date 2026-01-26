@@ -9,6 +9,8 @@ import "./interfaces/IUniswapV2Pair.sol";
 import "./interfaces/IUniswapV3Pool.sol";
 import "./interfaces/IUniswapV3SwapCallback.sol";
 import "./interfaces/IUniswapV4PoolManager.sol";
+import "./interfaces/IQuoterV2.sol";
+import "./interfaces/IQuoterV4.sol";
 
 /**
  * @title UniversalArbitrageRouter
@@ -21,8 +23,11 @@ import "./interfaces/IUniswapV4PoolManager.sol";
 contract UniversalArbitrageRouter is IUniswapV3SwapCallback {
     using BytesLib for bytes;
 
-    /// @notice Address of the wrapped IP token (e.g., WIP)
-    address public immutable wrappedIP;
+    /// @notice Uniswap V3 QuoterV2 address
+    address public immutable quoterV3;
+
+    /// @notice Uniswap V4 Quoter address
+    address public immutable quoterV4;
 
     /// @notice Thrown when the final output amount is less than the minimum
     error InsufficientOutputAmount();
@@ -32,6 +37,9 @@ contract UniversalArbitrageRouter is IUniswapV3SwapCallback {
 
     /// @notice Thrown when V3 callback is called by unauthorized address
     error UnauthorizedCallback();
+
+    /// @notice Thrown when input amount exceeds maximum for exact out swap
+    error ExcessiveInputAmount();
 
     /// @notice Emitted when a swap is executed
     event SwapExecuted(
@@ -53,10 +61,12 @@ contract UniversalArbitrageRouter is IUniswapV3SwapCallback {
 
     /**
      * @notice Constructor
-     * @param _wrappedIP Address of the wrapped IP token
+     * @param _quoterV3 Address of Uniswap V3 QuoterV2 contract
+     * @param _quoterV4 Address of Uniswap V4 Quoter contract
      */
-    constructor(address _wrappedIP) {
-        wrappedIP = _wrappedIP;
+    constructor(address _quoterV3, address _quoterV4) {
+        quoterV3 = _quoterV3;
+        quoterV4 = _quoterV4;
     }
 
     /**
@@ -116,23 +126,213 @@ contract UniversalArbitrageRouter is IUniswapV3SwapCallback {
         // Get final token for event
         uint256 lastCommand = uint8(commands[commands.length - 1]);
         tokenOut = _getTokenOut(lastCommand, inputs[inputs.length - 1]);
-
-        // Check if output token is wrapped IP - if so, unwrap and transfer native IP
-        if (tokenOut == wrappedIP) {
-            // Unwrap wrapped IP to native IP
-            IWETH(wrappedIP).withdraw(currentAmount);
-
-            // Transfer native IP to recipient
-            (bool success, ) = recipient.call{value: currentAmount}("");
-            require(success, "IP transfer failed");
-        } else {
-            // Transfer ERC20 token to recipient
-            IERC20(tokenOut).transfer(recipient, currentAmount);
-        }
+        
+        IERC20(tokenOut).transfer(recipient, currentAmount);
 
         emit ArbitrageExecuted(recipient, tokenIn, tokenOut, amountIn, currentAmount);
 
         return currentAmount;
+    }
+
+    /**
+     * @notice Execute a series of swap commands with exact output
+     * @dev Commands are processed in REVERSE order to calculate required inputs
+     * @param commands The commands to execute (each byte is a command type - must be exact out commands)
+     * @param inputs The encoded inputs for each command
+     * @param amountOut The desired final output amount
+     * @param amountInMaximum The maximum acceptable input amount (slippage protection)
+     * @param recipient The address to receive the final output tokens
+     * @return amountIn The actual input amount used
+     */
+    function executeExactOut(
+        bytes calldata commands,
+        bytes[] calldata inputs,
+        uint256 amountOut,
+        uint256 amountInMaximum,
+        address recipient
+    ) external returns (uint256 amountIn) {
+        require(commands.length == inputs.length, "Length mismatch");
+        require(commands.length > 0, "Empty commands");
+
+        // Calculate required amounts by processing in reverse
+        uint256[] memory amounts = new uint256[](commands.length + 1);
+        amounts[commands.length] = amountOut;
+
+        // Calculate required input amounts in reverse order
+        for (uint256 i = commands.length; i > 0; i--) {
+            uint256 commandType = uint8(commands[i - 1]);
+            uint256 requiredIn = _calculateRequiredInput(
+                commandType,
+                inputs[i - 1],
+                amounts[i]
+            );
+            amounts[i - 1] = requiredIn;
+        }
+
+        // Check if required input exceeds maximum
+        amountIn = amounts[0];
+        if (amountIn > amountInMaximum) {
+            revert ExcessiveInputAmount();
+        }
+
+        // Get initial token
+        address tokenIn = _getTokenIn(uint8(commands[0]), inputs[0]);
+
+        // Transfer initial input tokens from sender
+        IERC20(tokenIn).transferFrom(msg.sender, address(this), amountIn);
+
+        // Execute swaps in forward order using calculated amounts
+        for (uint256 i = 0; i < commands.length; i++) {
+            uint256 commandType = uint8(commands[i]);
+
+            if (commandType == Commands.V2_SWAP_EXACT_OUT) {
+                _v2SwapExactOut(inputs[i], amounts[i + 1]);
+            } else if (commandType == Commands.V3_SWAP_EXACT_OUT) {
+                _v3SwapExactOut(inputs[i], amounts[i + 1]);
+            } else if (commandType == Commands.V4_SWAP_EXACT_OUT) {
+                _v4SwapExactOut(inputs[i], amounts[i + 1]);
+            } else {
+                revert InvalidCommand();
+            }
+        }
+
+        // Get final token
+        uint256 lastCommand = uint8(commands[commands.length - 1]);
+        address tokenOut = _getTokenOut(lastCommand, inputs[inputs.length - 1]);
+
+        IERC20(tokenOut).transfer(recipient, amountOut);
+
+        emit ArbitrageExecuted(recipient, tokenIn, tokenOut, amountIn, amountOut);
+
+        return amountIn;
+    }
+
+    /**
+     * @notice Calculate required input for exact output
+     */
+    function _calculateRequiredInput(
+        uint256 commandType,
+        bytes calldata input,
+        uint256 amountOut
+    ) internal returns (uint256 amountIn) {
+        if (commandType == Commands.V2_SWAP_EXACT_OUT) {
+            return _calculateV2ExactOut(input, amountOut);
+        } else if (commandType == Commands.V3_SWAP_EXACT_OUT) {
+            return _calculateV3ExactOut(input, amountOut);
+        } else if (commandType == Commands.V4_SWAP_EXACT_OUT) {
+            return _calculateV4ExactOut(input, amountOut);
+        }
+        revert InvalidCommand();
+    }
+
+    /**
+     * @notice Calculate required input for V2 exact output
+     */
+    function _calculateV2ExactOut(
+        bytes calldata input,
+        uint256 amountOut
+    ) internal view returns (uint256 amountIn) {
+        address pair;
+        address tokenIn;
+
+        assembly {
+            let inputPtr := input.offset
+            pair := shr(96, calldataload(inputPtr))
+            tokenIn := shr(96, calldataload(add(inputPtr, 20)))
+        }
+
+        (uint112 reserve0, uint112 reserve1,) = IUniswapV2Pair(pair).getReserves();
+        address token0 = IUniswapV2Pair(pair).token0();
+        bool isToken0 = tokenIn == token0;
+
+        (uint112 reserveIn, uint112 reserveOut) = isToken0
+            ? (reserve0, reserve1)
+            : (reserve1, reserve0);
+
+        require(amountOut < reserveOut, "Insufficient liquidity");
+        uint256 numerator = uint256(reserveIn) * amountOut * 1000;
+        uint256 denominator = (uint256(reserveOut) - amountOut) * 997;
+        amountIn = (numerator / denominator) + 1;
+
+        return amountIn;
+    }
+
+    /**
+     * @notice Calculate required input for V3 exact output using QuoterV2
+     */
+    function _calculateV3ExactOut(
+        bytes calldata input,
+        uint256 amountOut
+    ) internal returns (uint256 amountIn) {
+        require(quoterV3 != address(0), "Quoter not configured");
+
+        address pool;
+        address tokenIn;
+        address tokenOut;
+
+        assembly {
+            let inputPtr := input.offset
+            pool := shr(96, calldataload(inputPtr))
+            tokenIn := shr(96, calldataload(add(inputPtr, 20)))
+            tokenOut := shr(96, calldataload(add(inputPtr, 40)))
+        }
+
+        // Get pool fee
+        uint24 fee = IUniswapV3Pool(pool).fee();
+
+        // Determine swap direction
+        address token0 = IUniswapV3Pool(pool).token0();
+        bool zeroForOne = tokenIn == token0;
+
+        // Prepare QuoterV2 params for exact output
+        IQuoterV2.QuoteExactOutputSingleParams memory params = IQuoterV2
+            .QuoteExactOutputSingleParams({
+            tokenIn: tokenIn,
+            tokenOut: tokenOut,
+            amount: amountOut,
+            fee: fee,
+            sqrtPriceLimitX96: zeroForOne
+                ? 4295128740  // MIN_SQRT_RATIO + 1
+                : 1461446703485210103287273052203988822378723970341 // MAX_SQRT_RATIO - 1
+        });
+
+        // Call QuoterV2 to get quote
+        (uint256 _amountIn, , , ) = IQuoterV2(quoterV3).quoteExactOutputSingle(params);
+        return _amountIn;
+    }
+
+    /**
+     * @notice Calculate required input for V4 exact output using QuoterV4
+     */
+    function _calculateV4ExactOut(
+        bytes calldata input,
+        uint256 amountOut
+    ) internal returns (uint256 amountIn) {
+        require(quoterV4 != address(0), "Quoter V4 not configured");
+
+        // Decode V4 input
+        (
+            ,
+            IUniswapV4PoolManager.PoolKey memory poolKey,
+            bool zeroForOne,
+            bytes memory hookData
+        ) = abi.decode(input, (address, IUniswapV4PoolManager.PoolKey, bool, bytes));
+
+        // Prepare V4 Quoter params for exact output
+        IQuoterV4.QuoteExactSingleParams memory params = IQuoterV4
+            .QuoteExactSingleParams({
+            poolKey: poolKey,
+            zeroForOne: zeroForOne,
+            exactAmount: uint128(amountOut),
+            sqrtPriceLimitX96: zeroForOne
+                ? 4295128740  // MIN_SQRT_RATIO + 1
+                : 1461446703485210103287273052203988822378723970341, // MAX_SQRT_RATIO - 1
+            hookData: hookData
+        });
+
+        // Call V4 Quoter to get quote for exact output
+        (uint256 _amountIn, ) = IQuoterV4(quoterV4).quoteExactOutputSingle(params);
+        return _amountIn;
     }
 
     /**
@@ -191,6 +391,54 @@ contract UniversalArbitrageRouter is IUniswapV3SwapCallback {
     }
 
     /**
+     * @notice Execute a Uniswap V2 exact output swap
+     * @param input Encoded input: (address pair, address tokenIn, address tokenOut)
+     * @param amountOut The desired output amount
+     * @return amountIn The input amount used
+     */
+    function _v2SwapExactOut(
+        bytes calldata input,
+        uint256 amountOut
+    ) internal returns (uint256 amountIn) {
+        address pair;
+        address tokenIn;
+        address tokenOut;
+
+        assembly {
+            let inputPtr := input.offset
+            pair := shr(96, calldataload(inputPtr))
+            tokenIn := shr(96, calldataload(add(inputPtr, 20)))
+            tokenOut := shr(96, calldataload(add(inputPtr, 40)))
+        }
+
+        // Calculate required input
+        (uint112 reserve0, uint112 reserve1,) = IUniswapV2Pair(pair).getReserves();
+        address token0 = IUniswapV2Pair(pair).token0();
+        bool isToken0 = tokenIn == token0;
+
+        (uint112 reserveIn, uint112 reserveOut) = isToken0
+            ? (reserve0, reserve1)
+            : (reserve1, reserve0);
+
+        require(amountOut < reserveOut, "Insufficient liquidity");
+        uint256 numerator = uint256(reserveIn) * amountOut * 1000;
+        uint256 denominator = (uint256(reserveOut) - amountOut) * 997;
+        amountIn = (numerator / denominator) + 1;
+
+        // Transfer tokens to pair
+        IERC20(tokenIn).transfer(pair, amountIn);
+
+        // Execute swap
+        (uint256 amount0Out, uint256 amount1Out) = isToken0
+            ? (uint256(0), amountOut)
+            : (amountOut, uint256(0));
+
+        IUniswapV2Pair(pair).swap(amount0Out, amount1Out, address(this), "");
+
+        emit SwapExecuted(Commands.V2_SWAP_EXACT_OUT, tokenIn, tokenOut, amountIn, amountOut);
+    }
+
+    /**
      * @notice Execute a Uniswap V3 exact input swap
      * @param input Encoded input: (address pool, address tokenIn, address tokenOut)
      * @param amountIn The input amount
@@ -236,6 +484,52 @@ contract UniversalArbitrageRouter is IUniswapV3SwapCallback {
         amountOut = uint256(-(zeroForOne ? amount1 : amount0));
 
         emit SwapExecuted(Commands.V3_SWAP_EXACT_IN, tokenIn, tokenOut, amountIn, amountOut);
+    }
+
+    /**
+     * @notice Execute a Uniswap V3 exact output swap
+     * @param input Encoded input: (address pool, address tokenIn, address tokenOut)
+     * @param amountOut The desired output amount
+     * @return amountIn The input amount used
+     */
+    function _v3SwapExactOut(
+        bytes calldata input,
+        uint256 amountOut
+    ) internal returns (uint256 amountIn) {
+        address pool;
+        address tokenIn;
+        address tokenOut;
+
+        assembly {
+            let inputPtr := input.offset
+            pool := shr(96, calldataload(inputPtr))
+            tokenIn := shr(96, calldataload(add(inputPtr, 20)))
+            tokenOut := shr(96, calldataload(add(inputPtr, 40)))
+        }
+
+        // Determine swap direction
+        address token0 = IUniswapV3Pool(pool).token0();
+        bool zeroForOne = tokenIn == token0;
+
+        // Execute swap with negative amountSpecified for exact output
+        uint160 sqrtPriceLimitX96 = zeroForOne
+            ? 4295128740
+            : 1461446703485210103287273052203988822378723970341;
+
+        bytes memory data = abi.encode(pool, tokenIn);
+
+        (int256 amount0, int256 amount1) = IUniswapV3Pool(pool).swap(
+            address(this),
+            zeroForOne,
+            -int256(amountOut), // Negative for exact output
+            sqrtPriceLimitX96,
+            data
+        );
+
+        // The input is the positive delta for the input token
+        amountIn = uint256(zeroForOne ? amount0 : amount1);
+
+        emit SwapExecuted(Commands.V3_SWAP_EXACT_OUT, tokenIn, tokenOut, amountIn, amountOut);
     }
 
     /**
@@ -331,17 +625,70 @@ contract UniversalArbitrageRouter is IUniswapV3SwapCallback {
     }
 
     /**
+     * @notice Execute a Uniswap V4 exact output swap
+     * @param input Encoded input: (address poolManager, PoolKey, bool zeroForOne, bytes hookData)
+     * @param amountOut The desired output amount
+     * @return amountIn The input amount used
+     */
+    function _v4SwapExactOut(
+        bytes calldata input,
+        uint256 amountOut
+    ) internal returns (uint256 amountIn) {
+        // Decode input
+        (
+            address poolManager,
+            IUniswapV4PoolManager.PoolKey memory poolKey,
+            bool zeroForOne,
+            bytes memory hookData
+        ) = abi.decode(input, (address, IUniswapV4PoolManager.PoolKey, bool, bytes));
+
+        address tokenIn = zeroForOne ? poolKey.currency0 : poolKey.currency1;
+        address tokenOut = zeroForOne ? poolKey.currency1 : poolKey.currency0;
+
+        // Approve pool manager (will be adjusted after swap)
+        IERC20(tokenIn).approve(poolManager, type(uint256).max);
+
+        // Setup swap params with negative amount for exact output
+        IUniswapV4PoolManager.SwapParams memory params = IUniswapV4PoolManager.SwapParams({
+            zeroForOne: zeroForOne,
+            amountSpecified: -int256(amountOut), // Negative for exact output
+            sqrtPriceLimitX96: zeroForOne
+                ? 4295128739
+                : 1461446703485210103287273052203988822378723970342
+        });
+
+        // Execute swap
+        (int256 amount0Delta, int256 amount1Delta) = IUniswapV4PoolManager(poolManager).swap(
+            poolKey,
+            params,
+            hookData
+        );
+
+        // Get actual input amount
+        amountIn = uint256(zeroForOne ? amount0Delta : amount1Delta);
+
+        // Settle input token
+        IUniswapV4PoolManager(poolManager).settle{value: 0}(tokenIn);
+
+        // Take output token
+        IUniswapV4PoolManager(poolManager).take(tokenOut, address(this), amountOut);
+
+        emit SwapExecuted(Commands.V4_SWAP_EXACT_OUT, tokenIn, tokenOut, amountIn, amountOut);
+    }
+
+    /**
      * @notice Helper to extract input token from command input
      */
     function _getTokenIn(uint256 commandType, bytes calldata input) internal pure returns (address) {
-        if (commandType == Commands.V2_SWAP_EXACT_IN || commandType == Commands.V3_SWAP_EXACT_IN) {
+        if (commandType == Commands.V2_SWAP_EXACT_IN || commandType == Commands.V3_SWAP_EXACT_IN ||
+            commandType == Commands.V2_SWAP_EXACT_OUT || commandType == Commands.V3_SWAP_EXACT_OUT) {
             // TokenIn is at offset 20 (after pool/pair address)
             address tokenIn;
             assembly {
                 tokenIn := shr(96, calldataload(add(input.offset, 20)))
             }
             return tokenIn;
-        } else if (commandType == Commands.V4_SWAP_EXACT_IN) {
+        } else if (commandType == Commands.V4_SWAP_EXACT_IN || commandType == Commands.V4_SWAP_EXACT_OUT) {
             (
                 ,
                 IUniswapV4PoolManager.PoolKey memory poolKey,
@@ -356,14 +703,15 @@ contract UniversalArbitrageRouter is IUniswapV3SwapCallback {
      * @notice Helper to extract output token from command input
      */
     function _getTokenOut(uint256 commandType, bytes calldata input) internal pure returns (address) {
-        if (commandType == Commands.V2_SWAP_EXACT_IN || commandType == Commands.V3_SWAP_EXACT_IN) {
+        if (commandType == Commands.V2_SWAP_EXACT_IN || commandType == Commands.V3_SWAP_EXACT_IN ||
+            commandType == Commands.V2_SWAP_EXACT_OUT || commandType == Commands.V3_SWAP_EXACT_OUT) {
             // TokenOut is at offset 40 (after pool/pair address and tokenIn)
             address tokenOut;
             assembly {
                 tokenOut := shr(96, calldataload(add(input.offset, 40)))
             }
             return tokenOut;
-        } else if (commandType == Commands.V4_SWAP_EXACT_IN) {
+        } else if (commandType == Commands.V4_SWAP_EXACT_IN || commandType == Commands.V4_SWAP_EXACT_OUT) {
             (
                 ,
                 IUniswapV4PoolManager.PoolKey memory poolKey,

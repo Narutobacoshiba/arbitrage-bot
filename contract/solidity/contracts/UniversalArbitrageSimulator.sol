@@ -294,8 +294,8 @@ contract UniversalArbitrageSimulator {
             zeroForOne: zeroForOne,
             exactAmount: uint128(amountIn),
             sqrtPriceLimitX96: zeroForOne
-                ? 4295128739  // MIN_SQRT_RATIO + 1
-                : 1461446703485210103287273052203988822378723970342, // MAX_SQRT_RATIO - 1
+                ? 4295128740  // MIN_SQRT_RATIO + 1
+                : 1461446703485210103287273052203988822378723970341, // MAX_SQRT_RATIO - 1
             hookData: hookData
         });
 
@@ -340,8 +340,8 @@ contract UniversalArbitrageSimulator {
             zeroForOne: zeroForOne,
             exactAmount: uint128(amountOut),
             sqrtPriceLimitX96: zeroForOne
-                ? 4295128739  // MIN_SQRT_RATIO + 1
-                : 1461446703485210103287273052203988822378723970342, // MAX_SQRT_RATIO - 1
+                ? 4295128740  // MIN_SQRT_RATIO + 1
+                : 1461446703485210103287273052203988822378723970341, // MAX_SQRT_RATIO - 1
             hookData: hookData
         });
 

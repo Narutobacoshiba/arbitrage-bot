@@ -550,4 +550,171 @@ contract UniversalArbitrageSimulator {
 
         return (amounts, totalProfit, profitBps);
     }
+
+    /**
+     * @notice Simulate multiple paths for exact output and return the best one
+     * @dev Only returns paths that successfully simulate. For exact out, "best" means lowest input required
+     * @param commandsList Array of command sequences to simulate (must be exact out commands)
+     * @param inputsList Array of input arrays for each command sequence
+     * @param amountOut The desired output amount for all paths
+     * @return bestAmountIn The lowest input amount required
+     * @return bestPathIndex The index of the best path
+     */
+    function simulateMultiplePathsExactOut(
+        bytes[] calldata commandsList,
+        bytes[][] calldata inputsList,
+        uint256 amountOut
+    ) external returns (uint256 bestAmountIn, uint256 bestPathIndex) {
+        require(commandsList.length == inputsList.length, "Length mismatch");
+        require(commandsList.length > 0, "Empty paths");
+
+        bestAmountIn = type(uint256).max;
+        bestPathIndex = 0;
+
+        for (uint256 i = 0; i < commandsList.length; i++) {
+            try this.simulateExactOut(commandsList[i], inputsList[i], amountOut) returns (
+                uint256 estimatedIn
+            ) {
+                // For exact out, lower input is better
+                if (estimatedIn < bestAmountIn && estimatedIn > 0) {
+                    bestAmountIn = estimatedIn;
+                    bestPathIndex = i;
+                }
+            } catch {
+                // Skip failed simulations
+                continue;
+            }
+        }
+
+        // If no valid path found, revert
+        if (bestAmountIn == type(uint256).max) {
+            revert SimulationFailed();
+        }
+
+        return (bestAmountIn, bestPathIndex);
+    }
+
+    /**
+     * @notice Simulate exact output and calculate expected profit
+     * @param commands The commands to simulate (must be exact out commands)
+     * @param inputs The encoded inputs for each command
+     * @param amountOut The desired final output amount
+     * @return profit The expected profit (0 if loss)
+     * @return profitBps The profit in basis points (10000 = 100%)
+     */
+    function simulateProfitExactOut(
+        bytes calldata commands,
+        bytes[] calldata inputs,
+        uint256 amountOut
+    ) external returns (uint256 profit, uint256 profitBps) {
+        uint256 amountIn = this.simulateExactOut(commands, inputs, amountOut);
+
+        // For exact out, profit = output - input
+        if (amountOut > amountIn) {
+            profit = amountOut - amountIn;
+            profitBps = (profit * 10000) / amountIn;
+        } else {
+            profit = 0;
+            profitBps = 0;
+        }
+
+        return (profit, profitBps);
+    }
+
+    /**
+     * @notice Batch simulate multiple exact output arbitrage opportunities
+     * @dev Useful for comparing many exact out paths at once
+     * @param commandsList Array of command sequences (must be exact out commands)
+     * @param inputsList Array of input arrays
+     * @param amountsOut Array of desired output amounts
+     * @return amountsIn Array of estimated required input amounts
+     * @return profits Array of estimated profits
+     */
+    function batchSimulateExactOut(
+        bytes[] calldata commandsList,
+        bytes[][] calldata inputsList,
+        uint256[] calldata amountsOut
+    ) external returns (uint256[] memory amountsIn, uint256[] memory profits) {
+        require(commandsList.length == inputsList.length, "Length mismatch");
+        require(commandsList.length == amountsOut.length, "Length mismatch");
+
+        amountsIn = new uint256[](commandsList.length);
+        profits = new uint256[](commandsList.length);
+
+        for (uint256 i = 0; i < commandsList.length; i++) {
+            try this.simulateExactOut(commandsList[i], inputsList[i], amountsOut[i]) returns (
+                uint256 estimatedIn
+            ) {
+                amountsIn[i] = estimatedIn;
+                // For exact out, profit = output - input
+                profits[i] = amountsOut[i] > estimatedIn
+                    ? amountsOut[i] - estimatedIn
+                    : 0;
+            } catch {
+                amountsIn[i] = 0;
+                profits[i] = 0;
+            }
+        }
+
+        return (amountsIn, profits);
+    }
+
+    /**
+     * @notice Get detailed simulation info for exact output path
+     * @dev Returns step-by-step amounts through the path in reverse order
+     * @param commands The commands to simulate (must be exact out commands)
+     * @param inputs The encoded inputs for each command
+     * @param amountOut The desired final output amount
+     * @return amounts Array of amounts at each step (amounts[0] = required input, amounts[last] = output)
+     * @return totalProfit The total profit
+     * @return profitBps The profit in basis points
+     */
+    function simulateExactOutWithDetails(
+        bytes calldata commands,
+        bytes[] calldata inputs,
+        uint256 amountOut
+    ) external returns (
+        uint256[] memory amounts,
+        uint256 totalProfit,
+        uint256 profitBps
+    ) {
+        require(commands.length == inputs.length, "Length mismatch");
+        require(commands.length > 0, "Empty commands");
+
+        amounts = new uint256[](commands.length + 1);
+        amounts[commands.length] = amountOut;
+
+        uint256 currentAmount = amountOut;
+
+        // Process commands in REVERSE order for exact output
+        for (uint256 i = commands.length; i > 0; i--) {
+            uint256 commandType = uint8(commands[i - 1]);
+
+            if (commandType == Commands.V2_SWAP_EXACT_OUT) {
+                currentAmount = _simulateV2SwapExactOut(inputs[i - 1], currentAmount);
+            } else if (commandType == Commands.V3_SWAP_EXACT_OUT) {
+                currentAmount = _simulateV3SwapExactOut(inputs[i - 1], currentAmount);
+            } else if (commandType == Commands.V4_SWAP_EXACT_OUT) {
+                currentAmount = _simulateV4SwapExactOut(inputs[i - 1], currentAmount);
+            } else {
+                revert InvalidCommand();
+            }
+
+            amounts[i - 1] = currentAmount;
+        }
+
+        // amounts[0] is the required input
+        uint256 amountIn = amounts[0];
+
+        // Calculate profit: output - input
+        if (amountOut > amountIn) {
+            totalProfit = amountOut - amountIn;
+            profitBps = (totalProfit * 10000) / amountIn;
+        } else {
+            totalProfit = 0;
+            profitBps = 0;
+        }
+
+        return (amounts, totalProfit, profitBps);
+    }
 }
